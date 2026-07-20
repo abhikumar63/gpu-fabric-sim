@@ -16,6 +16,7 @@ set(CORE_SOURCES
     src/routing/ecmp_router.cpp
     src/sim/simulator.cpp
     src/flow/allreduce_pattern.cpp
+    src/sim/telemetry.cpp
 )
 
 add_library(fabric_core ${CORE_SOURCES})
@@ -40,6 +41,7 @@ if(BUILD_TESTS)
         tests/test_event_queue.cpp
         tests/test_ecmp.cpp
         tests/test_allreduce.cpp
+        tests/test_telemetry.cpp
     )
     target_link_libraries(unit_tests PRIVATE fabric_core Catch2::Catch2WithMain)
 

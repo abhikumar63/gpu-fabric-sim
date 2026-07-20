@@ -56,9 +56,17 @@ void Simulator::try_start_hop(FlowId id) {
             // Phase 1: dropped flows are left incomplete rather than
             // retried/retransmitted. Retransmission modeling is a Phase 3+
             // concern once we're tracking loss-driven behavior deliberately.
+            if (telemetry_) {
+                telemetry_->record(now_, lid, LinkEventType::Drop,
+                                    static_cast<uint32_t>(link.queue.size()), link.drops);
+            }
             return;
         }
         link.queue.push_back(id);
+        if (telemetry_) {
+            telemetry_->record(now_, lid, LinkEventType::Enqueue,
+                                static_cast<uint32_t>(link.queue.size()), link.drops);
+        }
     }
 }
 
@@ -67,6 +75,12 @@ void Simulator::start_transmission(Flow& f, Link& link, SimTime now) {
     SimTime finish = now + link.transmit_seconds(f.size_bytes);
     link.busy_until = finish;
     queue_.push(finish, EventType::HopComplete, f.id, link.id);
+
+    if (telemetry_) {
+        telemetry_->record(now, link.id, LinkEventType::HopStart,
+                            static_cast<uint32_t>(link.queue.size()), link.drops);
+        telemetry_->record_busy_interval(link.id, now, finish);
+    }
 }
 
 void Simulator::handle_hop_complete(FlowId id, LinkId link_id) {
@@ -92,6 +106,11 @@ void Simulator::handle_hop_complete(FlowId id, LinkId link_id) {
         link.queue.pop_front();
         Flow& next_f = flows_.at(next_id);
         start_transmission(next_f, link, now_);
+    }
+
+    if (telemetry_) {
+        telemetry_->record(now_, link_id, LinkEventType::HopComplete,
+                            static_cast<uint32_t>(link.queue.size()), link.drops);
     }
 }
 

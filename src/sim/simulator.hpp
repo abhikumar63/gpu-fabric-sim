@@ -7,6 +7,7 @@
 #include "../flow/flow.hpp"
 #include "../routing/router.hpp"
 #include "../topology/clos_generator.hpp"
+#include "telemetry.hpp"
 
 namespace fabric {
 
@@ -38,6 +39,13 @@ public:
     using CompletionHook = std::function<void(const Flow&, Simulator&)>;
     void add_completion_hook(CompletionHook hook) { completion_hooks_.push_back(std::move(hook)); }
 
+    // Optional. If set, the simulator reports every link state change
+    // (transmission start/end, enqueue, drop) to it. Not owned — caller
+    // keeps the Telemetry alive for the Simulator's lifetime.
+    void set_telemetry(Telemetry* telemetry) { telemetry_ = telemetry; }
+
+    SimTime current_time() const { return now_; }
+
 private:
     void handle_flow_arrival(FlowId id);
     void handle_hop_complete(FlowId id, LinkId link_id);
@@ -50,6 +58,7 @@ private:
     SimTime now_ = 0.0;
     std::unordered_map<FlowId, Flow> flows_;
     std::vector<CompletionHook> completion_hooks_;
+    Telemetry* telemetry_ = nullptr;
 };
 
 }  // namespace fabric

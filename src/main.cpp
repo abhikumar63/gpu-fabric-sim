@@ -5,6 +5,7 @@
 #include "routing/ecmp_router.hpp"
 #include "sim/csv_writer.hpp"
 #include "sim/simulator.hpp"
+#include "sim/telemetry.hpp"
 #include "topology/clos_generator.hpp"
 
 using namespace fabric;
@@ -20,6 +21,9 @@ int main() {
 
     EcmpRouter router;
     Simulator sim(topo, router);
+
+    Telemetry telemetry;
+    sim.set_telemetry(&telemetry);
 
     // Phase 2 milestone: one ring all-reduce across all 16 hosts, 256MB
     // gradient payload — a realistic single-layer gradient sync size.
@@ -85,6 +89,26 @@ int main() {
     }
     std::cout << "All-reduce job completion time: " << job_completion * 1000 << " ms\n";
     std::cout << "Results written to results/phase2_allreduce_ecmp.csv\n";
+
+    // Phase 3: telemetry output + hotspot surfacing.
+    telemetry.write_csv("results/phase3_link_events.csv");
+    telemetry.write_summary_csv("results/phase3_link_summary.csv", sim.current_time());
+
+    auto summary = telemetry.summarize(sim.current_time());
+    std::sort(summary.begin(), summary.end(),
+              [](const LinkSummary& a, const LinkSummary& b) { return a.utilization > b.utilization; });
+
+    std::cout << "\nTop 5 links by utilization (potential hotspots):\n";
+    for (size_t i = 0; i < std::min<size_t>(5, summary.size()); ++i) {
+        const auto& s = summary[i];
+        const Link& l = topo.link(s.link_id);
+        std::cout << "  link " << s.link_id << " (" << topo.node(l.src).label() << " -> "
+                  << topo.node(l.dst).label() << "): utilization=" << (s.utilization * 100)
+                  << "%, max_queue_depth=" << s.max_queue_depth << ", drops=" << s.total_drops
+                  << ", hops=" << s.hop_count << "\n";
+    }
+    std::cout << "Telemetry written to results/phase3_link_events.csv and "
+                 "results/phase3_link_summary.csv\n";
 
     return 0;
 }
