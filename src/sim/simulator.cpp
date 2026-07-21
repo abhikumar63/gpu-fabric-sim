@@ -5,6 +5,7 @@ namespace fabric {
 void Simulator::schedule_flow(Flow flow) {
     SimTime t = flow.arrival_time;
     FlowId id = flow.id;
+    flow.current_node = flow.src;
     flows_[id] = std::move(flow);
     queue_.push(t, EventType::FlowArrival, id);
 }
@@ -22,30 +23,38 @@ void Simulator::run() {
                 break;
             case EventType::HopStart:
             case EventType::FlowComplete:
-                // Not used as queued events in the Phase 1 model: HopStart is
-                // synchronous inside try_start_hop, and FlowComplete is
-                // recorded directly in handle_hop_complete once the last hop
-                // finishes. Kept in the enum for Phase 3+ telemetry hooks.
+                // Not used as queued events: HopStart is synchronous inside
+                // try_advance, and FlowComplete is recorded directly in
+                // handle_hop_complete once current_node reaches dst. Kept in
+                // the enum for potential Phase 6 telemetry hooks.
                 break;
         }
     }
 }
 
 void Simulator::handle_flow_arrival(FlowId id) {
-    Flow& f = flows_.at(id);
-    f.path = router_.route(topo_, f.src, f.dst, id);
-    f.hop_index = 0;
-    if (f.path.empty()) {
-        // No path found (disconnected src/dst) — mark failed by leaving
-        // completion_time at -1. Shouldn't happen on a well-formed fat-tree.
-        return;
-    }
-    try_start_hop(id);
+    try_advance(id);
 }
 
-void Simulator::try_start_hop(FlowId id) {
+void Simulator::try_advance(FlowId id) {
     Flow& f = flows_.at(id);
-    LinkId lid = f.path[f.hop_index];
+    if (f.current_node == f.dst) {
+        // Shouldn't normally be reached here (handle_hop_complete catches
+        // arrival directly), but keep it safe if a hook re-triggers a
+        // same-node flow.
+        f.completion_time = now_;
+        return;
+    }
+
+    auto next_link_opt = router_.next_hop(topo_, f.current_node, f.dst, id, now_);
+    if (!next_link_opt) {
+        // No forward-progress link found — leave the flow incomplete
+        // (completion_time stays -1). Shouldn't happen on a connected
+        // fat-tree; surfaced as incomplete rather than crashing so a
+        // malformed topology shows up as a benchmark anomaly, not a segfault.
+        return;
+    }
+    LinkId lid = *next_link_opt;
     Link& link = topo_.link(lid);
 
     if (link.busy_until <= now_) {
@@ -53,9 +62,6 @@ void Simulator::try_start_hop(FlowId id) {
     } else {
         if (link.queue.size() >= link.queue_capacity) {
             link.drops++;
-            // Phase 1: dropped flows are left incomplete rather than
-            // retried/retransmitted. Retransmission modeling is a Phase 3+
-            // concern once we're tracking loss-driven behavior deliberately.
             if (telemetry_) {
                 telemetry_->record(now_, lid, LinkEventType::Drop,
                                     static_cast<uint32_t>(link.queue.size()), link.drops);
@@ -87,17 +93,18 @@ void Simulator::handle_hop_complete(FlowId id, LinkId link_id) {
     Flow& f = flows_.at(id);
     Link& link = topo_.link(link_id);
 
-    f.hop_index++;
-    if (f.hop_index >= f.path.size()) {
+    f.current_node = link.dst;
+
+    if (f.current_node == f.dst) {
         f.completion_time = now_;
-        // Copy the completed flow before invoking hooks: a hook may call
-        // schedule_flow(), which inserts into flows_. unordered_map
-        // insertion never invalidates references to *other* existing
-        // elements, but taking a copy here avoids relying on that subtlety.
+        // Copy before invoking hooks: a hook may call schedule_flow(),
+        // which inserts into flows_. unordered_map insertion never
+        // invalidates references to *other* existing elements, but taking a
+        // copy here avoids relying on that subtlety.
         Flow completed_copy = f;
         for (auto& hook : completion_hooks_) hook(completed_copy, *this);
     } else {
-        try_start_hop(id);
+        try_advance(id);
     }
 
     // Free the link for the next queued flow, if any.

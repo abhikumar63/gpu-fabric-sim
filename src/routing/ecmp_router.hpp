@@ -1,25 +1,23 @@
 #pragma once
-#include <map>
-#include <utility>
+#include <unordered_map>
 
 #include "router.hpp"
 
 namespace fabric {
 
-// Static equal-cost multi-path routing. Finds all shortest (min-hop) paths
-// between src and dst once per (src, dst) pair (cached), then deterministically
-// picks one per-flow via hash(flow_id) — the standard ECMP flow-hashing model.
-// Never looks at link load. This is the baseline Phase 4 must beat.
+// Static equal-cost multi-path routing, decided independently at each hop —
+// this is how real ECMP-capable switches behave (each switch hashes the
+// flow and picks among its own local equal-cost next-hops; there is no
+// global path precomputed at the source). Never looks at link load. This
+// is the baseline Phase 4's adaptive router is measured against.
 class EcmpRouter : public Router {
 public:
-    std::vector<LinkId> route(const ClosTopology& topo, NodeId src, NodeId dst,
-                               FlowId flow_id) override;
+    std::optional<LinkId> next_hop(const ClosTopology& topo, NodeId current_node, NodeId dst,
+                                    FlowId flow_id, SimTime now) override;
 
 private:
-    const std::vector<std::vector<LinkId>>& shortest_paths(const ClosTopology& topo, NodeId src,
-                                                             NodeId dst);
-
-    std::map<std::pair<NodeId, NodeId>, std::vector<std::vector<LinkId>>> path_cache_;
+    const std::vector<int>& dist_to(const ClosTopology& topo, NodeId dst);
+    std::unordered_map<NodeId, std::vector<int>> dist_cache_;
 };
 
 }  // namespace fabric

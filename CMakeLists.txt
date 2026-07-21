@@ -13,7 +13,9 @@ add_compile_options(-Wall -Wextra -Wpedantic)
 
 set(CORE_SOURCES
     src/topology/clos_generator.cpp
+    src/routing/router.cpp
     src/routing/ecmp_router.cpp
+    src/routing/congestion_router.cpp
     src/sim/simulator.cpp
     src/flow/allreduce_pattern.cpp
     src/sim/telemetry.cpp
@@ -24,6 +26,9 @@ target_include_directories(fabric_core PUBLIC src)
 
 add_executable(fabric_sim src/main.cpp)
 target_link_libraries(fabric_sim PRIVATE fabric_core)
+
+add_executable(run_comparison bench/run_comparison.cpp)
+target_link_libraries(run_comparison PRIVATE fabric_core)
 
 # ---- Tests ----
 option(BUILD_TESTS "Build unit tests" ON)
@@ -42,6 +47,7 @@ if(BUILD_TESTS)
         tests/test_ecmp.cpp
         tests/test_allreduce.cpp
         tests/test_telemetry.cpp
+        tests/test_congestion_router.cpp
     )
     target_link_libraries(unit_tests PRIVATE fabric_core Catch2::Catch2WithMain)
 

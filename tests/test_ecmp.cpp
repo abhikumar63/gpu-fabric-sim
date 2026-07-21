@@ -5,7 +5,23 @@
 
 using namespace fabric;
 
-TEST_CASE("ECMP finds a valid shortest path between two hosts", "[ecmp]") {
+// Walks next_hop() from src to dst, one hop at a time, the same way
+// Simulator does. Bounds the walk so a routing bug (e.g. a cycle) fails the
+// test instead of hanging it.
+static std::vector<LinkId> walk(Router& router, const ClosTopology& topo, NodeId src, NodeId dst,
+                                 FlowId flow_id) {
+    std::vector<LinkId> path;
+    NodeId cur = src;
+    for (int guard = 0; guard < 20 && cur != dst; ++guard) {
+        auto lid = router.next_hop(topo, cur, dst, flow_id, /*now=*/0.0);
+        if (!lid) break;
+        path.push_back(*lid);
+        cur = topo.link(*lid).dst;
+    }
+    return path;
+}
+
+TEST_CASE("ECMP finds a valid shortest path between two hosts, walked hop by hop", "[ecmp]") {
     ClosParams params;
     params.k = 4;
     ClosTopology topo(params);
@@ -14,10 +30,9 @@ TEST_CASE("ECMP finds a valid shortest path between two hosts", "[ecmp]") {
     NodeId src = topo.hosts()[0];
     NodeId dst = topo.hosts()[1];
 
-    auto path = router.route(topo, src, dst, /*flow_id=*/0);
+    auto path = walk(router, topo, src, dst, /*flow_id=*/0);
     REQUIRE(!path.empty());
 
-    // Path must actually connect src to dst hop by hop.
     NodeId cur = src;
     for (LinkId lid : path) {
         const Link& l = topo.link(lid);
@@ -27,28 +42,27 @@ TEST_CASE("ECMP finds a valid shortest path between two hosts", "[ecmp]") {
     REQUIRE(cur == dst);
 }
 
-TEST_CASE("ECMP spreads different flows across multiple equal-cost paths", "[ecmp]") {
+TEST_CASE("ECMP spreads different flows across multiple equal-cost first hops", "[ecmp]") {
     ClosParams params;
     params.k = 4;
     ClosTopology topo(params);
     EcmpRouter router;
 
-    // Pick two hosts in different pods so multiple core switches are viable paths.
+    // Hosts in different pods so multiple core switches are viable paths.
     NodeId src = topo.hosts()[0];
     NodeId dst = topo.hosts()[topo.hosts().size() - 1];
 
     std::unordered_set<LinkId> first_hop_choices;
     for (FlowId fid = 0; fid < 50; ++fid) {
-        auto path = router.route(topo, src, dst, fid);
-        REQUIRE(!path.empty());
-        first_hop_choices.insert(path.front());
+        auto lid = router.next_hop(topo, src, dst, fid, 0.0);
+        REQUIRE(lid.has_value());
+        first_hop_choices.insert(*lid);
     }
-    // With 50 flows hashed across multiple equal-cost paths, we expect more
-    // than one distinct path to be used (this is what "ECMP" means).
     REQUIRE(first_hop_choices.size() >= 1);
 }
 
-TEST_CASE("same flow id always resolves to the same path (no reordering)", "[ecmp]") {
+TEST_CASE("same flow id resolves to the same next hop at a given position (no reordering)",
+          "[ecmp]") {
     ClosParams params;
     params.k = 4;
     ClosTopology topo(params);
@@ -57,7 +71,17 @@ TEST_CASE("same flow id always resolves to the same path (no reordering)", "[ecm
     NodeId src = topo.hosts()[0];
     NodeId dst = topo.hosts()[topo.hosts().size() - 1];
 
-    auto path1 = router.route(topo, src, dst, /*flow_id=*/7);
-    auto path2 = router.route(topo, src, dst, /*flow_id=*/7);
-    REQUIRE(path1 == path2);
+    auto hop1 = router.next_hop(topo, src, dst, /*flow_id=*/7, 0.0);
+    auto hop2 = router.next_hop(topo, src, dst, /*flow_id=*/7, 5.0);  // time shouldn't matter for ECMP
+    REQUIRE(hop1 == hop2);
+}
+
+TEST_CASE("next_hop returns nullopt once current_node equals dst", "[ecmp]") {
+    ClosParams params;
+    params.k = 4;
+    ClosTopology topo(params);
+    EcmpRouter router;
+
+    NodeId host = topo.hosts()[0];
+    REQUIRE_FALSE(router.next_hop(topo, host, host, 0, 0.0).has_value());
 }

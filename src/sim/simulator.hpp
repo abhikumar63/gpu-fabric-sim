@@ -17,9 +17,13 @@ namespace fabric {
 // first. It's sufficient to prove routing/topology plumbing and produces
 // real queueing delay under contention, but it is NOT the realistic model
 // for incast congestion — real concurrent flows share link bandwidth
-// (processor-sharing / max-min fair). Phase 3/4 should replace this with a
-// fair-sharing link model before the congestion-detection numbers are
-// treated as meaningful; tracked in docs/architecture.md.
+// (processor-sharing / max-min fair). Tracked in docs/architecture.md as a
+// follow-up; the Phase 4 A/B comparison is still apples-to-apples because
+// both routers run under the identical link model.
+//
+// Routing is decided PER HOP (see Router::next_hop), not once at flow
+// arrival — this is what lets a congestion-aware router respond to
+// conditions that changed after a flow started.
 class Simulator {
 public:
     Simulator(ClosTopology& topo, Router& router) : topo_(topo), router_(router) {}
@@ -29,13 +33,13 @@ public:
 
     const std::unordered_map<FlowId, Flow>& completed_flows() const { return flows_; }
 
-    // Called with every flow immediately after it completes (both hops
-    // finished). Traffic patterns with inter-step dependencies (e.g.
-    // ring all-reduce: node can't send step s+1 until it's received step s)
-    // register a hook here and call schedule_flow() on the next flow in the
-    // chain, using the completed flow's completion_time as the new flow's
-    // arrival_time. Keeps Simulator itself pattern-agnostic — it only knows
-    // about topology, routing, and event ordering.
+    // Called with every flow immediately after it completes (reached dst).
+    // Traffic patterns with inter-step dependencies (e.g. ring all-reduce:
+    // node can't send step s+1 until it's received step s) register a hook
+    // here and call schedule_flow() on the next flow in the chain, using the
+    // completed flow's completion_time as the new flow's arrival_time. Keeps
+    // Simulator itself pattern-agnostic — it only knows about topology,
+    // routing, and event ordering.
     using CompletionHook = std::function<void(const Flow&, Simulator&)>;
     void add_completion_hook(CompletionHook hook) { completion_hooks_.push_back(std::move(hook)); }
 
@@ -50,7 +54,10 @@ private:
     void handle_flow_arrival(FlowId id);
     void handle_hop_complete(FlowId id, LinkId link_id);
     void start_transmission(Flow& f, Link& link, SimTime now);
-    void try_start_hop(FlowId id);
+    // Ask the router for the next link from f's current_node and either
+    // start transmitting immediately or queue behind whatever's already
+    // using that link. Called at flow arrival and after every hop completes.
+    void try_advance(FlowId id);
 
     ClosTopology& topo_;
     Router& router_;
