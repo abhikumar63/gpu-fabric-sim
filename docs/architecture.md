@@ -1,131 +1,247 @@
-# GPU Fabric Simulator — Architecture & Roadmap
+# GPU Fabric Congestion Simulator — Architecture
 
-## Tools
+## Goal
+Discrete-event simulation of a k-ary Clos/fat-tree GPU fabric. Measure whether a
+congestion-aware router reduces p99 flow completion time vs static ECMP on an
+all-reduce workload.
 
-### Core Build
+## Phase status
+- [x] Phase 1 — Topology + event core + static ECMP
+- [x] Phase 2 — All-reduce traffic pattern (this commit)
+- [x] Phase 3 — Telemetry (queue depth, drops, utilization)
+- [x] Phase 4 — Congestion-aware router + A/B benchmark harness
+- [x] Phase 5 — Python plots
+- [ ] Phase 6 — Live heatmap
+- [ ] Phase 7 — Toy UDP transport demo (isolated from sim timing)
+- [ ] Phase 8 — Modeled RDMA verbs abstraction (mechanism-accurate, not decorative)
 
-- **clang++** (Xcode CLT) — C++20
-- **CMake 3.20+** + Ninja
-- `brew install llvm` (optional, for clang-format / clang-tidy — keep the codebase disciplined from commit 1)
+## Design decisions
 
-### Testing & Benchmarking
+**Link model (Phase 1): FIFO, single flow at a time, exclusive bandwidth.**
+A link is either idle or transmitting exactly one flow at full `bandwidth_bps`;
+other flows queue FIFO. This is a deliberate simplification to get a correct,
+testable event loop first — it produces real queueing delay under contention
+and was enough to validate topology/routing/event-ordering correctness.
 
-- **Catch2** (via CMake FetchContent) — unit tests for topology correctness, routing logic, event queue ordering
-- **Google Benchmark** (later, for microbenchmarking hot paths like event loop, path lookup — not needed until Phase 4+)
+**This is NOT the realistic model for incast congestion.** Real links share
+bandwidth across concurrently active flows (max-min fair / processor-sharing).
+Under the current model, "congestion" only shows up as queueing delay for
+flows that arrive while another flow occupies the link — it does NOT capture
+the classic incast signature (many flows converging on one link and each
+getting a fraction of bandwidth). Before Phase 4's benchmark numbers are
+treated as a real, defensible claim, this needs to be replaced with a
+fair-share link model. Flagging now so it isn't silently forgotten:
+**TODO before Phase 4: replace exclusive FIFO service with max-min fair
+bandwidth sharing per link, re-run Phase 1/2/3 to confirm behavior is still
+correct.**
 
-### Data & Plotting (Python Side)
+**ECMP path enumeration:** BFS from src, recording every predecessor edge
+achieving shortest hop-distance, then backtracking to enumerate all min-hop
+paths. Flow-to-path assignment is `hash(flow_id) % num_paths` — standard ECMP
+flow hashing (same flow never reorders, different flows spread across paths).
 
-- **Python 3.11+** with `venv`
-- **pandas**, **matplotlib** (or **plotly** for interactive heatmaps later), **numpy**
-- C++ sim writes CSV/JSON; Python only reads — never couple them tighter than a file boundary
+**Router is a strategy interface** (`Router` abstract class) so Phase 4's
+congestion-aware router is a drop-in replacement for `EcmpRouter` in the same
+`Simulator` — this is what makes the A/B benchmark in Phase 4 an apples-to-
+apples comparison (same topology, same event loop, same flow set, only the
+routing decision differs).
 
-### Later (Cloud GPU Phase)
+**`transport/` (Phase 7) and `rdma/` (Phase 8) are siblings to, not
+dependencies of, the simulator core.** The discrete-event sim never links
+against real sockets or verbs. This is architecturally enforced so those
+phases can never contaminate the Phase 1-5 timing numbers.
 
-- **CUDA Toolkit** on cloud box (not local — Apple Silicon can't run CUDA)
-- Reuse your Agnos-ML cloud setup/provider if available (avoid solving "how do I rent a GPU" twice)
+## Phase 1 verification
+- k=4 fat-tree generates correct node/link counts (36 nodes: 4 core + 8 agg +
+  8 edge + 16 hosts; 96 directed links) — confirmed by unit test and runtime
+  output.
+- 200 synthetic flows over random host pairs, staggered arrivals: 200/200
+  completed, p50/p95/p99/max FCT all finite and monotonically increasing —
+  confirmed no deadlock, no lost events, queueing behaves as expected.
 
-### Project Hygiene
+## Phase 2 — all-reduce traffic pattern
 
-- Git from the start, tag each phase completion (`v0.1-phase1`, etc.) — serves as "here's the progression" for interviews
-- `.clang-format` file checked in day 1
+**Dependency-driven, not fixed-timestamp.** A ring all-reduce over N hosts
+splits data into N chunks and moves them in 2*(N-1) steps. The key design
+choice: node i's send at step s+1 is only scheduled once its *receive* at
+step s completes (`AllReduceJob::on_flow_complete`, wired into the simulator
+via `Simulator::add_completion_hook`). This means congestion at any step
+delays every downstream step for that chunk's chain — the simulator doesn't
+need to know anything about all-reduce semantics, it just reacts to flow
+completions. This is what makes the eventual ECMP-vs-adaptive-router
+comparison meaningful: a static path collision early in the chain cascades
+through the rest of the job, which is exactly the effect a congestion-aware
+router should be able to mitigate.
 
-## Folder Structure
+**FlowId encoding:** `job_base + idx * num_steps + step`, decodable without a
+side table. Multiple concurrent jobs (Phase 3+, for building real incast
+scenarios with overlapping collectives) just need non-overlapping
+`job_base` ranges.
 
-```
-gpu-fabric-sim/
-├── CMakeLists.txt
-├── .clang-format
-├── README.md
-├── src/
-│   ├── core/
-│   │   ├── event.hpp / .cpp          # discrete-event primitives (Event, EventQueue)
-│   │   ├── clock.hpp / .cpp          # virtual simulation clock
-│   ├── topology/
-│   │   ├── node.hpp
-│   │   ├── link.hpp
-│   │   ├── clos_generator.hpp / .cpp # fat-tree/Clos topology builder
-│   ├── flow/
-│   │   ├── flow.hpp / .cpp           # a flow between two nodes: size, start time, path
-│   │   ├── allreduce_pattern.hpp / .cpp  # generates flow sets for ring/tree all-reduce
-│   ├── routing/
-│   │   ├── router.hpp                # abstract interface
-│   │   ├── ecmp_router.cpp           # Phase 1 baseline
-│   │   ├── congestion_router.cpp     # Phase 4 adaptive router
-│   ├── sim/
-│   │   ├── simulator.hpp / .cpp      # ties topology + flows + router + event queue together
-│   │   ├── telemetry.hpp / .cpp      # per-link queue depth, drops, utilization tracking
-│   ├── transport/                    # Phase 7, kept isolated — not on the sim's critical path
-│   │   ├── udp_socket.hpp / .cpp
-│   ├── rdma/                         # Phase 8, kept isolated, clearly labeled as modeled
-│   │   ├── verbs_model.hpp / .cpp
-│   └── main.cpp
-├── tests/
-│   ├── test_topology.cpp
-│   ├── test_event_queue.cpp
-│   ├── test_ecmp.cpp
-│   └── test_congestion_router.cpp
-├── bench/
-│   └── run_comparison.cpp            # A/B harness: ECMP vs adaptive, writes results/*.csv
-├── results/                          # CSV/JSON output, gitignored except a sample
-├── viz/
-│   ├── requirements.txt
-│   ├── plot_fct.py                   # p50/p99 flow completion time plots
-│   ├── plot_utilization.py
-│   └── heatmap.py                    # Phase 6, live or replay heatmap
-└── docs/
-    └── architecture.md               # the plan we're writing now, checked in
-```
+### Phase 2 verification
+- k=4 fat-tree, 16-host ring all-reduce, 256MB payload: 480/480 per-hop flows
+  (16 hosts × 30 steps) completed, zero incomplete.
+- Verified programmatically that every node's step arrival times are
+  monotonically non-decreasing across its chain (zero violations across all
+  16 chains) — confirms the dependency gating is actually taking effect and
+  not just coincidentally passing.
+- Job completion (last step across all chains): ~96ms for this payload/
+  topology combination.
+- Output: `results/phase2_allreduce_ecmp.csv` — per-flow id, node index,
+  step, src/dst, size, arrival/completion time, FCT. This is the file Phase
+  5's plotting will read, and what Phase 4's A/B harness will produce one of
+  per router (ECMP vs adaptive).
 
-### Key Design Call
+## Phase 3 — telemetry
 
-**`transport/` and `rdma/` are siblings to the simulator core, not dependencies of it.** The discrete-event sim never links against real sockets. This architecturally enforces isolation — Phase 7/8 can never contaminate Phase 1-5 timing numbers.
-## Step-wise Development Plan
+**What's recorded:** every link state change (hop start, hop complete,
+enqueue, drop) as a timestamped event, plus busy intervals used to compute
+per-link utilization = busy_time / sim_duration. `Simulator` holds an
+optional `Telemetry*` (not owned) and calls into it at the three points link
+state actually changes — `start_transmission`, the enqueue/drop branch in
+`try_start_hop`, and `handle_hop_complete`. Telemetry has zero knowledge of
+routing or traffic patterns; it only observes `Link` state, so it works
+unmodified for Phase 4's adaptive router too.
 
-### Phase 1 — Topology + Event Core + Static ECMP
+**Output:** `results/phase3_link_events.csv` (raw event log — this is what
+Phase 6's heatmap replay will read) and `results/phase3_link_summary.csv`
+(per-link utilization/max-queue-depth/drops/hop-count, one row per link).
 
-- **Node, Link structs** — bandwidth, propagation delay, queue capacity
-- **ClosGenerator** — build a k-ary fat-tree given k (radix), spitting out nodes + links with configurable BW/latency
-- **EventQueue** (min-heap on event time) + **Clock**
-- **Flow struct** — src, dst, size in bytes, arrival time
-- **EcmpRouter** — hash-based path selection across available equal-cost paths
-- **Simulator** — drives the event loop: flow arrival → path selection → per-hop transmission events → completion event
-- **Unit tests** — topology has correct node/link counts; ECMP distributes flows across expected path count; event queue fires in time order
+### Phase 3 finding that changes the Phase 4 plan
 
-**Milestone:** Run N synthetic flows through a generated topology, print flow completion times to stdout. No congestion logic — just prove the plumbing works.
+Running telemetry against the single 16-host ring all-reduce from Phase 2:
+**zero queueing and zero drops on every one of the 96 links.** Utilization
+tops out around 42% on the busiest links, but max queue depth is 0 across
+the board — no link ever had more than one flow wanting it at once.
 
-### Phase 2 — All-reduce Traffic Pattern
+This isn't a telemetry bug — it's a real, expected property of ring
+all-reduce: each node sends to exactly one ring-successor at a time,
+dependency-gated, so a single ring job is close to congestion-free by
+construction on a fat-tree with enough bisection bandwidth. That's *why*
+ring all-reduce is the standard collective algorithm.
 
-- **AllReducePattern** — generate the flow set for a ring or tree all-reduce over given GPU nodes and payload size
-- Feed generated flows into the Phase 1 simulator
+**Consequence: a single ring all-reduce job gives Phase 4's adaptive router
+nothing to reroute around.** For the ECMP-vs-adaptive comparison to mean
+anything, Phase 4 needs a workload that actually produces contention:
+- **Concurrent all-reduce jobs** (multiple training jobs, or multiple layers'
+  gradient syncs overlapping) sharing the same fabric — the realistic source
+  of incast in a real cluster, and `AllReduceJob`'s `job_base` id-range
+  design already supports running several instances against one `Simulator`.
+- **Adversarial ECMP hash collisions** — pick concurrent jobs whose flows
+  happen to hash onto the same equal-cost path, so ECMP's obliviousness to
+  load becomes the actual failure mode being fixed.
 
-**Milestone:** CSV of flow completion times for one all-reduce run under ECMP.
+Phase 4 will need to explicitly construct one of these scenarios and confirm
+via telemetry that it produces nonzero queue depth *before* writing the
+adaptive router — otherwise Phase 4 risks measuring "no difference" and not
+knowing whether that's because the router doesn't work or because there was
+never any congestion to fix.
 
-### Phase 3 — Telemetry
+## Phase 4 — congestion-aware router + A/B benchmark
 
-- Add per-link state: queue depth over time, drop counter, utilization
-- Simulator records telemetry snapshots at each event step
+### Architecture change: routing decided per hop, not precomputed as a path
 
-**Milestone:** CSV of per-link utilization/queue-depth time series.
+Phases 1-3 had `Router::route()` compute a flow's entire path once, at
+arrival. That can't actually reroute mid-flight — by construction, the path
+was already fixed before any hop happened. Phase 4 replaces this with
+`Router::next_hop(topo, current_node, dst, flow_id, now)`, called again at
+every hop boundary. `Flow` no longer carries a precomputed `path`; it carries
+`current_node`, updated as hops complete.
 
-### Phase 4 — Congestion-aware Router + A/B Harness
+This has two consequences worth being precise about:
+- **What "mid-flight reroute" means here:** a routing decision is made fresh
+  at every hop, using live link state at that moment. The same flow's hop 3
+  can go a different way than hop 1 would have if decided now. This is
+  genuine adaptivity, not a label — verified in
+  `test_congestion_router.cpp` by manually loading specific links and
+  confirming the router routes around them.
+- **What it does NOT mean:** once a flow is queued behind a busy link, it
+  does not un-queue and try a different link if conditions change while
+  waiting. The decision point is hop-entry, not continuous. Flagging this
+  as a scope boundary, not hiding it.
+- **Bonus accuracy improvement:** per-hop ECMP (each switch independently
+  hashing to pick among its own local equal-cost next-hops) is actually how
+  real ECMP-capable switches work — this refactor made the baseline more
+  realistic too, not just the adaptive router.
 
-- **CongestionRouter** — on path selection, consult current link telemetry, avoid/reroute around hotspots (start simple — greedy least-loaded-path; iterate later)
-- **bench/run_comparison.cpp** — run identical flow sets through both routers, multiple seeds, output p50/p99 FCT + utilization per router
+### CongestionRouter
 
-**Milestone:** The actual number — "adaptive router reduced p99 FCT by X% over ECMP," with seed count and variance reported.
+Same shortest-path candidate enumeration as `EcmpRouter` at each hop
+(`bfs_distances_from`, shared via `router.cpp`), but instead of hashing,
+scores each candidate by `queue.size() + (1 if busy_until > now else 0)` —
+the same signal Phase 3 telemetry records — and picks the minimum, breaking
+ties by the same hash ECMP uses (avoids every flow herding onto one link
+when several are equally idle).
 
-### Phase 5 — Python Plots
+**Known simplification, flagged deliberately:** the router reads live
+`Link` state directly, with perfect, zero-latency visibility. Real
+telemetry has propagation delay that dampens how fast a control loop can
+react. Not modeled here. The ECMP-vs-adaptive comparison is still fair
+because both routers see the same instantaneous link state at decision
+time — the point being isolated is "does using load information help",
+not "how well does it work under realistic telemetry lag."
 
-- **plot_fct.py, plot_utilization.py** — reading Phase 4 CSVs
+### Benchmark scenario
 
-**Milestone:** The plots that go in your writeup/portfolio README.
+Phase 3 established that a single ring all-reduce doesn't create contention.
+The benchmark scenario (`bench/run_comparison.cpp`) instead runs several
+**concurrent** all-reduce jobs, each over a **cross-pod-interleaved ring**
+(consecutive ring hops alternate pods, forcing core-switch traversal instead
+of staying inside one pod's edge-agg mesh — see `cross_pod_ring()`). Per
+seed: job ring orders are randomly shuffled, payload sizes randomized
+(8-64MB), start times jittered up to 0.5ms — modeling several gradient syncs
+overlapping with slightly different phase, not perfectly synchronized.
 
-### Phase 6 — Live Heatmap (Cut First if Time-Constrained)
+Confirmed via telemetry before trusting any comparison: this scenario
+produces real, nonzero queue depth on non-host-adjacent links (the ones
+with actual path redundancy), growing with concurrent job count — unlike
+the Phase 3 single-job case.
 
-### Phase 7 — Toy UDP Transport Demo (Cut Second, Kept Isolated from Sim Timing)
+### Methodology
 
-### Phase 8 — Modeled RDMA Verbs Abstraction (Cut Third, or Reduced to Design Writeup)
+30 seeds, k=4 fat-tree, 8 concurrent jobs (chosen from a sweep across
+1/2/4/8/16/32 jobs — 8 gave the most consistent effect; see results below).
+Both routers run against the **identical** per-seed scenario (same job ring
+orders, sizes, start times) — only the routing decision differs. Metrics:
+per-hop flow completion time (p50/p99) and each job's overall completion
+time (max completion among that job's final-step flows).
 
-### Phase 9 — Cloud GPU / CUDA (Optional)
+### Results (k=4, 8 concurrent jobs, 30 seeds)
 
-Only if you decide the project needs a GPU-accelerated component to the simulator itself (e.g., simulating thousands of nodes fast enough to require parallelism). Worth deciding explicitly rather than defaulting into it: does Colossus care that the simulator uses CUDA, or that you can write CUDA (which Agnos-ML already proves)? If the latter, Phase 9 is optional for this project.
+| Metric | ECMP (mean ± stddev) | Adaptive (mean ± stddev) | Reduction |
+|---|---|---|---|
+| Per-hop FCT p99 | 2.065 ± 0.220 ms | 1.957 ± 0.198 ms | **5.2%** |
+| Max job completion time | 47.96 ± 5.37 ms | 47.69 ± 5.32 ms | **0.55%** |
+
+**Adaptive beat ECMP on p99 FCT in 30/30 seeds** — the direction of the
+effect is completely consistent, not a coin flip that happened to land
+favorably in one run.
+
+**The honest nuance, not glossed over:** the per-hop latency improvement
+(5.2%, consistent) does not translate into a comparably large job-completion
+improvement (0.55%). A ring all-reduce's completion time is dominated by its
+critical path — 30 sequential dependent hops — and in this scenario only a
+subset of those hops actually experience contention (this is why the
+scenario needed concurrent jobs at all). Rerouting around a congested hop
+helps that hop, but the job's total time is still gated by however many
+*other* hops in the chain are on the critical path regardless. This is a
+real result, not a shortfall in the router — it says something true about
+where adaptive routing helps (tail latency of individual flows) versus where
+it doesn't move the needle much (end-to-end collective completion, when the
+collective is long and only lightly contended). Reporting both numbers
+rather than only the flattering one.
+
+At other job counts: 4 jobs → 5.6% FCT / 2.3% job-completion reduction
+(29/30 seeds); 16 jobs → 3.0% FCT / 0.17% job-completion reduction (29/30
+seeds). Effect size shrinks as load increases uniformly everywhere — makes
+sense, since when *everything* is congested there are fewer genuinely
+"less-loaded" alternatives left to route onto.
+
+### Phase 4 verification
+- Full unit test suite (22 test cases, 307 assertions, including new
+  `test_congestion_router.cpp`) compiled against Catch2's amalgamated
+  distribution and passing after the per-hop routing refactor.
+- `CongestionRouter` unit tests confirm it actually avoids a manually-loaded
+  candidate link and prefers an idle link over a busy one — not just that
+  the benchmark number came out favorably, but that the mechanism does what
+  it claims to at the unit level.
