@@ -11,7 +11,7 @@ all-reduce workload.
 - [x] Phase 3 — Telemetry (queue depth, drops, utilization)
 - [x] Phase 4 — Congestion-aware router + A/B benchmark harness
 - [x] Phase 5 — Python plots
-- [ ] Phase 6 — Live heatmap
+- [x] Phase 6 — Live heatmap
 - [ ] Phase 7 — Toy UDP transport demo (isolated from sim timing)
 - [ ] Phase 8 — Modeled RDMA verbs abstraction (mechanism-accurate, not decorative)
 
@@ -245,3 +245,52 @@ sense, since when *everything* is congested there are fewer genuinely
   candidate link and prefers an idle link over a busy one — not just that
   the benchmark number came out favorably, but that the mechanism does what
   it claims to at the unit level.
+
+  
+## Phase 6 — live heatmap
+ 
+**Why not reuse Phase 3's telemetry directly:** Phase 3's `results/phase3_link_events.csv`
+comes from the single-job all-reduce (Phase 2), which — per the Phase 3
+finding above — has zero queueing. A heatmap of that would just be a flat
+gray fabric the entire time, which proves nothing. The heatmap instead needs
+telemetry from the Phase 4 contention scenario.
+ 
+**`bench/heatmap_data.cpp`** runs the identical scenario (same seed, same
+job specs) under both `EcmpRouter` and `CongestionRouter` and dumps three
+files: `results/phase6_topology.csv` (node types/pods, for layout — written
+once, since both routers run on the same topology structure) and one raw
+telemetry event log per router (`phase6_events_ecmp.csv`,
+`phase6_events_adaptive.csv`). This is what lets the animation show ECMP's
+static hotspots sitting in one panel while the adaptive router visibly
+drains the same congestion in the other, side by side, same underlying
+traffic.
+ 
+**Refactor along the way:** the scenario generator (`cross_pod_ring`,
+`generate_scenario`) was duplicated between `run_comparison.cpp` and the new
+`heatmap_data.cpp`. Factored it into `src/flow/scenario.{hpp,cpp}` instead —
+both the benchmark and the heatmap dump now call the identical function, so
+there's no risk of the heatmap visualizing a subtly different scenario than
+the one the benchmark measured. Verified this refactor was a no-op:
+`run_comparison`'s output (5.2% / 0.55% reduction, 30/30 seeds) was
+unchanged after moving the code.
+ 
+**`viz/heatmap.py`** reconstructs node positions (host/edge/agg/core rows,
+grouped by pod; core switches spread evenly since they don't belong to a
+single pod) and, for each of a fixed number of animation frames, looks up
+each link's most-recently-recorded queue depth at that point in time
+(piecewise-constant reconstruction via `numpy.searchsorted` over the sorted
+event log — correct because Telemetry records queue depth *after* every
+state-changing event, so the last recorded value is exactly the queue depth
+until the next event). The two directed links per physical connection are
+combined by max load into one visual edge. Output: `viz/out/heatmap.gif`.
+ 
+Verified the render isn't blank/broken by extracting a frame and confirming
+real color variation (253 distinct colors, full 0-255 range) rather than
+just checking the script exited 0.
+ 
+### Phase 6 verification
+- `bench/heatmap_data.cpp` compiled and run (8 jobs, seed 0): topology CSV
+  (96 links) plus ~53k and ~50k telemetry events for ECMP and adaptive
+  respectively.
+- `viz/heatmap.py` produced a 60-frame GIF; spot-checked frame 20 for actual
+  visual content rather than trusting a clean exit code.

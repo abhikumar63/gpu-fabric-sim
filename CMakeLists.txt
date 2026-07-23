@@ -18,6 +18,7 @@ set(CORE_SOURCES
     src/routing/congestion_router.cpp
     src/sim/simulator.cpp
     src/flow/allreduce_pattern.cpp
+    src/flow/scenario.cpp
     src/sim/telemetry.cpp
 )
 
@@ -29,6 +30,9 @@ target_link_libraries(fabric_sim PRIVATE fabric_core)
 
 add_executable(run_comparison bench/run_comparison.cpp)
 target_link_libraries(run_comparison PRIVATE fabric_core)
+
+add_executable(heatmap_data bench/heatmap_data.cpp)
+target_link_libraries(heatmap_data PRIVATE fabric_core)
 
 # ---- Tests ----
 option(BUILD_TESTS "Build unit tests" ON)
