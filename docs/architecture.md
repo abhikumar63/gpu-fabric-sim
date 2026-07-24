@@ -12,8 +12,8 @@ all-reduce workload.
 - [x] Phase 4 — Congestion-aware router + A/B benchmark harness
 - [x] Phase 5 — Python plots
 - [x] Phase 6 — Live heatmap
-- [ ] Phase 7 — Toy UDP transport demo (isolated from sim timing)
-- [ ] Phase 8 — Modeled RDMA verbs abstraction (mechanism-accurate, not decorative)
+- [x] Phase 7 — Toy UDP transport demo (isolated from sim timing)
+- [x] Phase 8 — Modeled RDMA verbs abstraction (mechanism-accurate, not decorative)
 
 ## Design decisions
 
@@ -246,15 +246,14 @@ sense, since when *everything* is congested there are fewer genuinely
   the benchmark number came out favorably, but that the mechanism does what
   it claims to at the unit level.
 
-  
 ## Phase 6 — live heatmap
- 
+
 **Why not reuse Phase 3's telemetry directly:** Phase 3's `results/phase3_link_events.csv`
 comes from the single-job all-reduce (Phase 2), which — per the Phase 3
 finding above — has zero queueing. A heatmap of that would just be a flat
 gray fabric the entire time, which proves nothing. The heatmap instead needs
 telemetry from the Phase 4 contention scenario.
- 
+
 **`bench/heatmap_data.cpp`** runs the identical scenario (same seed, same
 job specs) under both `EcmpRouter` and `CongestionRouter` and dumps three
 files: `results/phase6_topology.csv` (node types/pods, for layout — written
@@ -264,7 +263,7 @@ telemetry event log per router (`phase6_events_ecmp.csv`,
 static hotspots sitting in one panel while the adaptive router visibly
 drains the same congestion in the other, side by side, same underlying
 traffic.
- 
+
 **Refactor along the way:** the scenario generator (`cross_pod_ring`,
 `generate_scenario`) was duplicated between `run_comparison.cpp` and the new
 `heatmap_data.cpp`. Factored it into `src/flow/scenario.{hpp,cpp}` instead —
@@ -273,7 +272,7 @@ there's no risk of the heatmap visualizing a subtly different scenario than
 the one the benchmark measured. Verified this refactor was a no-op:
 `run_comparison`'s output (5.2% / 0.55% reduction, 30/30 seeds) was
 unchanged after moving the code.
- 
+
 **`viz/heatmap.py`** reconstructs node positions (host/edge/agg/core rows,
 grouped by pod; core switches spread evenly since they don't belong to a
 single pod) and, for each of a fixed number of animation frames, looks up
@@ -283,14 +282,97 @@ event log — correct because Telemetry records queue depth *after* every
 state-changing event, so the last recorded value is exactly the queue depth
 until the next event). The two directed links per physical connection are
 combined by max load into one visual edge. Output: `viz/out/heatmap.gif`.
- 
+
 Verified the render isn't blank/broken by extracting a frame and confirming
 real color variation (253 distinct colors, full 0-255 range) rather than
 just checking the script exited 0.
- 
+
 ### Phase 6 verification
 - `bench/heatmap_data.cpp` compiled and run (8 jobs, seed 0): topology CSV
   (96 links) plus ~53k and ~50k telemetry events for ECMP and adaptive
   respectively.
 - `viz/heatmap.py` produced a 60-frame GIF; spot-checked frame 20 for actual
   visual content rather than trusting a clean exit code.
+
+## Phase 7 — toy UDP transport demo
+
+`src/transport/udp_socket.hpp` is a thin RAII wrapper over real POSIX
+sockets (`bind`, `send_to`, `recv_from`, `set_recv_timeout`) — actual
+syscalls, actual kernel network stack, on loopback. `bench/udp_demo.cpp`
+runs a real concurrent client/server (`std::thread`) and measures two
+things with real wall-clock timing: one-directional throughput (send 5000
+x 1024B datagrams as fast as possible, no pacing) and ping-pong RTT (500
+round trips, client times each one).
+
+**Enforced isolation, not just claimed:** `udp_demo` and its test executable
+do not link `fabric_core` at all — checked at the CMake level
+(`target_link_libraries` for both omits it), not just asserted in a
+comment. The discrete-event simulator's timing is never touched by this
+code.
+
+**An honest correction during testing:** the first draft's comment claimed
+"over loopback, real UDP essentially never drops packets" — an assumption,
+not a measurement. Running it said otherwise: sending 5000 datagrams
+back-to-back with no pacing measurably dropped a large fraction of them
+(91% on one run, 50% on a re-run) — the default kernel socket receive
+buffer overflowing before the server's `recv` loop could drain it. Fixed
+the comment to describe what actually happened instead of what seemed
+plausible. This is arguably a better demo outcome than the original
+assumption: it's a real, reproducible (if variable) demonstration of "UDP
+gives you no delivery guarantee," not a claim requiring the reader's trust.
+
+RTT: p50 ~10us, p99 ~50us on this machine — real kernel syscall + scheduling
+overhead, useful context for why the fabric simulator's idealized 500ns
+per-hop `prop_delay_sec` is a modeled constant, not something achievable by
+an actual userspace UDP socket.
+
+### Phase 7 verification
+- `tests/test_udp_socket.cpp`: 5 test cases against real sockets on ephemeral
+  ports — bind, send/recv round-trip, timeout behavior (bounded to 0.1s so
+  the test suite doesn't hang), sender-port reporting, move semantics.
+- `udp_demo` compiled and run twice; loss numbers differed between runs
+  (91% vs 50%), confirming the result is genuine OS-level behavior rather
+  than a fixed, replayed number.
+
+## Phase 8 — modeled RDMA verbs abstraction
+
+`src/rdma/verbs_model.hpp` — explicitly labeled in its own top comment as
+NOT a libibverbs binding. What it models: the QP setup state machine
+(RESET->INIT->RTR->RTS, enforced in order — `post_write` before RTS fails,
+same as real hardware would reject it) and the specific mechanism that
+makes RDMA WRITE fast: zero added remote-CPU overhead, versus a
+`modeled_tcp_transfer_seconds()` contrast function with a fixed ~10us
+receiver-side cost representing kernel copy + interrupt handling — the cost
+one-sided RDMA WRITE specifically avoids.
+
+**The point of building this instead of just asserting "RDMA is faster":**
+`bench/rdma_demo.cpp` computes the relative overhead across message sizes
+and the shape is the actual, well-documented reason RDMA matters more for
+some workloads than others:
+
+| size | RDMA WRITE | modeled TCP | relative overhead |
+|---|---|---|---|
+| 64B | 0.51us | 10.51us | 95.2% |
+| 4KB | 0.83us | 10.83us | 92.4% |
+| 64KB | 5.74us | 15.74us | 63.5% |
+| 1MB | 84.4us | 94.4us | 10.6% |
+| 16MB | 1342.7us | 1352.7us | 0.7% |
+
+At 64B, the fixed overhead **is** almost the entire TCP latency — this is
+why RDMA matters most for small, high-message-rate transfers (KV-cache
+handoff in disaggregated serving is the concrete example from the earlier
+RDMA-demo scoping discussion). At 16MB, bandwidth dominates regardless of
+transport and the one-sided advantage nearly vanishes. The model produces
+this shape from the mechanism, not from being tuned to produce it.
+
+**Kept isolated at the build level**, same as Phase 7: `rdma_demo` and its
+test executable don't link `fabric_core`.
+
+### Phase 8 verification
+- `tests/test_rdma_model.cpp`: state-machine ordering (legal and illegal
+  transitions), `post_write` rejection before RTS, latency formula exactness
+  (`Catch::Approx`), TCP-model always costing more for identical size, and
+  — the test that actually checks the claim this phase exists to make —
+  relative overhead strictly decreasing as size grows (64B > 64KB > 16MB),
+  with explicit bounds (small case >90%, large case <5%).
+- `rdma_demo` compiled and run; output matches the table above.

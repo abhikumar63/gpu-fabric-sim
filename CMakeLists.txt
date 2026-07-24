@@ -34,6 +34,19 @@ target_link_libraries(run_comparison PRIVATE fabric_core)
 add_executable(heatmap_data bench/heatmap_data.cpp)
 target_link_libraries(heatmap_data PRIVATE fabric_core)
 
+# ---- Phase 7/8: transport and RDMA demos ----
+# Deliberately NOT linked against fabric_core. See docs/architecture.md:
+# "transport/ and rdma/ are siblings to, not dependencies of, the simulator
+# core" — enforced here at the build-graph level, not just by convention.
+find_package(Threads REQUIRED)
+
+add_executable(udp_demo bench/udp_demo.cpp src/transport/udp_socket.cpp)
+target_include_directories(udp_demo PRIVATE src)
+target_link_libraries(udp_demo PRIVATE Threads::Threads)
+
+add_executable(rdma_demo bench/rdma_demo.cpp src/rdma/verbs_model.cpp)
+target_include_directories(rdma_demo PRIVATE src)
+
 # ---- Tests ----
 option(BUILD_TESTS "Build unit tests" ON)
 if(BUILD_TESTS)
@@ -55,7 +68,20 @@ if(BUILD_TESTS)
     )
     target_link_libraries(unit_tests PRIVATE fabric_core Catch2::Catch2WithMain)
 
+    # Separate executable for transport/rdma tests, same reasoning as the
+    # demos above: these modules don't depend on fabric_core, so their tests
+    # don't link it either — keeps the isolation real, not just asserted.
+    add_executable(unit_tests_isolated
+        tests/test_udp_socket.cpp
+        tests/test_rdma_model.cpp
+        src/transport/udp_socket.cpp
+        src/rdma/verbs_model.cpp
+    )
+    target_include_directories(unit_tests_isolated PRIVATE src)
+    target_link_libraries(unit_tests_isolated PRIVATE Catch2::Catch2WithMain Threads::Threads)
+
     include(CTest)
     include(Catch)
     catch_discover_tests(unit_tests)
+    catch_discover_tests(unit_tests_isolated)
 endif()
