@@ -50,6 +50,7 @@ class QueuePair {
 public:
     QueuePair(uint32_t qp_num, double link_bandwidth_bps, double link_latency_sec);
 
+    uint32_t qp_num() const { return qp_num_; }
     QPState state() const { return state_; }
     bool transition(QPState next);  // false on an illegal (out-of-order) transition
 

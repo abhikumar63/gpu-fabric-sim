@@ -376,3 +376,5 @@ test executable don't link `fabric_core`.
   relative overhead strictly decreasing as size grows (64B > 64KB > 16MB),
   with explicit bounds (small case >90%, large case <5%).
 - `rdma_demo` compiled and run; output matches the table above.
+
+Bug fixes and continuous development were integral part of this project.

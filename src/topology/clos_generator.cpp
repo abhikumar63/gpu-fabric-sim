@@ -14,7 +14,7 @@ NodeId ClosTopology::add_node(NodeType type, uint32_t pod) {
 LinkId ClosTopology::add_link(NodeId src, NodeId dst, double bw, double prop_delay,
                                uint32_t qcap) {
     LinkId id = static_cast<LinkId>(links_.size());
-    links_.push_back(Link{id, src, dst, bw, prop_delay, qcap});
+    links_.push_back(Link{id, src, dst, bw, prop_delay, qcap, 0.0, {}, 0});
     adjacency_[src].push_back(id);
     return id;
 }
